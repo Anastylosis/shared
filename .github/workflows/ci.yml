@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: Anastylosis/.github/.github/workflows/go-ci.yml@v1
+    permissions:
+      contents: read
+      checks: write
+      # Codecov uploads authenticate with an OIDC token. A reusable workflow
+      # cannot grant itself more than the caller holds, so it has to be here.
+      id-token: write
+    secrets: inherit
+    with:
+      # There is nothing to install: these two only say what the cross-build
+      # compiles. The platform tests cover the rest.
+      binary-name: shared
+      main-package: ./sshconn
+      check-tidy: true
+      # The Go line is the lowest of the apps.
+      min-go: true
+      # Locks, signals and sockets differ by system.
+      platform-tests: true
+      offline-isolation: true
+      vulncheck-fail: true
+      fuzz-targets: |
+        ./visible FuzzText
+        ./previews FuzzPick
+        ./previews FuzzPart
+        ./semver FuzzCompare
+      # No api-compat: v0 may break at any release.
