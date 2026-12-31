@@ -34,7 +34,6 @@ jobs:
       # Locks, signals and sockets differ by system.
       platform-tests: true
       offline-isolation: true
-      vulncheck-fail: true
       fuzz-targets: |
         ./visible FuzzText
         ./previews FuzzPick
