@@ -118,11 +118,13 @@ const childEnv = "RUNLOCK_CHILD"
 
 func TestMain(m *testing.M) {
 	if p := os.Getenv(childEnv); p != "" {
-		if _, err := Try(p); err != nil {
+		l, err := Try(p)
+		if err != nil {
 			os.Exit(3)
 		}
 		_, _ = os.Stdout.WriteString("held\n")
 		time.Sleep(time.Minute)
+		_ = l.Close()
 		os.Exit(0)
 	}
 	os.Exit(m.Run())

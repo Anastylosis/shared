@@ -17,13 +17,14 @@ var ErrLocked = errors.New("the lock is held by another process")
 
 // busyLimit bounds the retries of an open that is refused while another
 // process deletes the file, so that a folder nobody may write to is reported.
-const busyLimit = 3 * time.Second
+var busyLimit = 3 * time.Second
 
 // Options change how Wait goes about it. The zero value is fine.
 type Options struct {
 	// Poll is the time between attempts, 100ms if zero.
 	Poll time.Duration
-	// Notice is called once when the lock was not free for NoticeAfter.
+	// Notice is called once when somebody still holds the lock after
+	// NoticeAfter.
 	Notice      func()
 	NoticeAfter time.Duration
 	// Remove deletes the file when the lock is let go. Locks on one path may
@@ -31,7 +32,8 @@ type Options struct {
 	Remove bool
 }
 
-// Lock is a lock that is held.
+// Lock is a lock that is held, until Close or the end of the process. Keep it
+// for as long as that: Go closes the file of one that nothing refers to.
 type Lock struct {
 	f      *os.File
 	path   string
@@ -58,16 +60,17 @@ func Try(path string) (*Lock, error) {
 	var since time.Time
 	for {
 		l, err := attempt(path, false)
-		if !errors.Is(err, errMoment) {
+		var m *moment
+		if !errors.As(err, &m) {
 			return l, err
 		}
 		if since.IsZero() {
 			since = time.Now()
 		}
 		if time.Since(since) >= busyLimit {
-			return nil, err
+			return nil, m.err
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(momentPoll)
 	}
 }
 
@@ -84,24 +87,27 @@ func Wait(ctx context.Context, path string, o Options) (*Lock, error) {
 			return nil, fmt.Errorf("waiting for lock %s: %w", path, err)
 		}
 		l, err := attempt(path, o.Remove)
+		pause := o.Poll
+		var m *moment
 		switch {
 		case errors.Is(err, ErrLocked):
 			since = time.Time{}
-		case errors.Is(err, errMoment):
+			if !told && o.Notice != nil && time.Since(start) >= o.NoticeAfter {
+				told = true
+				o.Notice()
+			}
+		case errors.As(err, &m):
+			pause = min(pause, momentPoll)
 			if since.IsZero() {
 				since = time.Now()
 			}
 			if time.Since(since) >= busyLimit {
-				return nil, err
+				return nil, m.err
 			}
 		default:
 			return l, err
 		}
-		if !told && o.Notice != nil && time.Since(start) >= o.NoticeAfter {
-			told = true
-			o.Notice()
-		}
-		t := time.NewTimer(o.Poll)
+		t := time.NewTimer(pause)
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -110,16 +116,21 @@ func Wait(ctx context.Context, path string, o Options) (*Lock, error) {
 	}
 }
 
-// errMoment is a failure that may be over in a moment.
-var errMoment = errors.New("the lock file is being deleted")
+// moment is a failure that may be over in a moment. err is what to say if not.
+type moment struct{ err error }
+
+func (m *moment) Error() string { return m.err.Error() }
+
+const momentPoll = 10 * time.Millisecond
 
 func attempt(path string, remove bool) (*Lock, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		err = fmt.Errorf("lock: %w", err)
 		if beingDeleted(err) {
-			return nil, fmt.Errorf("lock %s: %w: %w", path, errMoment, err)
+			return nil, &moment{err}
 		}
-		return nil, fmt.Errorf("lock: %w", err)
+		return nil, err
 	}
 	if err := tryLock(f); err != nil {
 		_ = f.Close()
@@ -134,7 +145,7 @@ func attempt(path string, remove bool) (*Lock, error) {
 	_ = unlock(f)
 	_ = f.Close()
 	if err == nil {
-		err = errMoment
+		return nil, &moment{fmt.Errorf("lock %s: the file is deleted again and again", path)}
 	}
 	return nil, fmt.Errorf("lock %s: %w", path, err)
 }
