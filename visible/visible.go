@@ -18,8 +18,9 @@ import (
 // UTF-8 become U+FFFD.
 //
 // A joiner (U+200C, U+200D) or a variation selector (U+FE00 to U+FE0F) stays
-// where it does its work, which is after a character that can be seen: many
-// scripts and emoji need them. The flags of England, Scotland and Wales, which
+// only where it does its work: between emoji, in scripts that join their
+// letters, such as Arabic and those of India, and after the characters that have
+// variants. It never stays in Latin, Greek or Cyrillic. The flags of England, Scotland and Wales, which
 // are written with tags, stay whole.
 func Text(s string, keep ...rune) string {
 	if !utf8.ValidString(s) {
@@ -29,15 +30,41 @@ func Text(s string, keep ...rune) string {
 		return s
 	}
 	var b strings.Builder
-	var c context
+	var before rune // what a joiner or selector would apply to, 0 for nothing
+	selected := false
 	for i := 0; i < len(s); {
 		if f := flag(s[i:]); f != "" {
 			b.WriteString(f)
-			i, c = i+len(f), seen
+			i, before, selected = i+len(f), 0x1F3F4, false
 			continue
 		}
 		r, n := utf8.DecodeRuneInString(s[i:])
-		if c.takes(r) || slices.Contains(keep, r) {
+		after, _ := utf8.DecodeRuneInString(s[i+n:])
+		if i+n == len(s) {
+			after = 0
+		}
+		var stays bool
+		switch {
+		case joiner(r):
+			stays = joins(before, after)
+			before = 0
+		case selector(r):
+			stays = !selected && selects(before, r, after)
+			selected = true
+			if !stays {
+				before = 0
+			}
+		case special(r):
+			before = 0
+		default:
+			stays = true
+			if selected = false; unicode.IsSpace(r) {
+				before = 0
+			} else if !unicode.Is(unicode.Inherited, r) { // an accent belongs to its letter
+				before = r
+			}
+		}
+		if stays || slices.Contains(keep, r) {
 			b.WriteString(s[i : i+n])
 		} else {
 			b.WriteString(Spell(r))
@@ -54,38 +81,39 @@ func Hidden(r rune) bool { return special(r) && !joiner(r) && !selector(r) }
 // Spell is how Text writes a hidden character.
 func Spell(r rune) string { return fmt.Sprintf("[U+%04X]", r) }
 
-// context is what stands before a character.
-type context int
+// joins says whether a joiner does anything between two characters.
+func joins(before, after rune) bool {
+	if symbol(before) {
+		return symbol(after)
+	}
+	return (joining(before) || unicode.IsDigit(before)) && joining(after)
+}
 
-const (
-	nothing  context = iota // or something hidden
-	seen                    // a character that can be seen
-	selected                // that and a variation selector
-)
-
-// takes says whether r may stay after what came before, and goes on to it.
-func (c *context) takes(r rune) bool {
-	was := *c
-	switch {
-	case joiner(r):
-		*c = nothing
-		return was != nothing
-	case selector(r):
-		if was != seen {
-			*c = nothing
-			return false
+// selects says whether there may be a variant v of the character before it.
+func selects(before, v, after rune) bool {
+	switch v {
+	case 0xFE0E, 0xFE0F: // as text, as emoji
+		if before < 0x80 {
+			return after == 0x20E3 // a keycap: 1, # and the like in a box
 		}
-		*c = selected
-		return true
-	case special(r):
-		*c = nothing
-		return false
+		return symbol(before) || strings.ContainsRune("‼⁉ℹ〰", before)
+	case 0xFE00, 0xFE01, 0xFE02:
+		return unicode.In(before, unicode.Han, unicode.Myanmar, unicode.Phags_Pa) || before >= 0x80 && unicode.Is(unicode.Sm, before)
 	}
-	*c = seen
-	if unicode.IsSpace(r) {
-		*c = nothing
-	}
-	return true
+	return false
+}
+
+// symbol says whether r may be an emoji. Skin tones are Sk.
+func symbol(r rune) bool {
+	return r >= 0x80 && r != utf8.RuneError && unicode.In(r, unicode.So, unicode.Sm) || r >= 0x1F3FB && r <= 0x1F3FF
+}
+
+// joining says whether r is of a script where joiners may matter.
+func joining(r rune) bool {
+	return (unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsDigit(r)) && r >= 0x80 &&
+		!unicode.In(r, unicode.Common, unicode.Inherited, unicode.Latin, unicode.Greek, unicode.Cyrillic,
+			unicode.Armenian, unicode.Georgian, unicode.Hebrew, unicode.Han, unicode.Hiragana,
+			unicode.Katakana, unicode.Hangul, unicode.Bopomofo, unicode.Thai, unicode.Lao)
 }
 
 func joiner(r rune) bool   { return r == 0x200C || r == 0x200D }
@@ -93,14 +121,15 @@ func selector(r rune) bool { return r >= 0xFE00 && r <= 0xFE0F }
 
 func special(r rune) bool {
 	switch r {
-	case 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2028, 0x2029, 0x2065, 0x2800, 0x3164, 0xFFA0:
-		// Separators, and letters that show as nothing.
+	case 0x2028, 0x2029, 0x2800: // separators, and Braille without a dot
 		return true
 	}
 	return unicode.IsControl(r) ||
 		// The marks before Arabic numbers are format characters, but seen.
 		unicode.Is(unicode.Cf, r) && !unicode.Is(unicode.Prepended_Concatenation_Mark, r) ||
 		unicode.Is(unicode.Variation_Selector, r) ||
+		// Letters that show as nothing, and what is reserved for more of them.
+		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
 		r >= 0xE0000 && r <= 0xE0FFF
 }
 
@@ -141,7 +170,7 @@ func JSON(raw string, keep ...rune) string {
 			return quoted
 		}
 		shown := Text(s, keep...)
-		if shown == s {
+		if shown == s && utf8.ValidString(quoted) {
 			return quoted
 		}
 		var b strings.Builder
