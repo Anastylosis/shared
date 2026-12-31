@@ -2,6 +2,7 @@ package previews
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -142,8 +143,8 @@ func TestDrop(t *testing.T) {
 	gone(t, s, "k", newer.ID, "dropped")
 	c.pass(time.Hour)
 	Add(s, "k", "c")
-	if len(s.drops) != 0 {
-		t.Errorf("%d drops kept for good", len(s.drops))
+	if len(s.taken) != 0 {
+		t.Errorf("%d drops kept for good", len(s.taken))
 	}
 }
 
@@ -301,4 +302,29 @@ func FuzzPart(f *testing.F) {
 			t.Errorf("%q became %q", all, got)
 		}
 	})
+}
+
+// The clock on the wall is set back over an hour, and then right again.
+func TestAReplacedPreviewStaysGoneWhateverTheClock(t *testing.T) {
+	c := newClock()
+	s := New(Options{Now: c.now})
+	old := Add(s, "x", "old")
+	claim := take(t, s, "x", old.ID)
+	c.pass(-2 * time.Hour)
+	Add(s, "x", "new")
+	c.pass(2*time.Hour + time.Minute)
+	Add(s, "y", "other")
+	claim.Back()
+	gone(t, s, "x", old.ID, "replaced")
+}
+
+func TestPickOfNothing(t *testing.T) {
+	for _, only := range [][]string{nil, {}} {
+		if got, err := Pick(only, []string{}); !errors.Is(err, ErrNothingPicked) || got != nil {
+			t.Errorf("%v %v", got, err)
+		}
+	}
+	if got, err := Pick([]float64{1}, []float64{1, math.NaN()}); err != nil || len(got) != 1 {
+		t.Errorf("a number that is none was added: %v %v", got, err)
+	}
 }

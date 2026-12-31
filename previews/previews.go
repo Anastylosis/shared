@@ -61,24 +61,15 @@ type Store struct {
 	total int
 	now   func() time.Time
 
-	mu   sync.Mutex
-	kept []kept // oldest first
-	// drops are the calls that made previews invalid in the last hour, for
-	// those that were taken at the time. dropped is how many there ever were.
-	drops   []drop
-	dropped int
+	mu    sync.Mutex
+	kept  []kept   // oldest first
+	taken []*Claim // those that may still give theirs back
 }
 
 type kept struct {
 	id, kind string
 	value    any
 	made     time.Time
-}
-
-type drop struct {
-	n     int
-	at    time.Time
-	match func(kind string, value any) bool
 }
 
 // New is an empty Store.
@@ -122,13 +113,14 @@ func Take[T any](s *Store, kind, id string) (Preview[T], *Claim, error) {
 	if err != nil {
 		return p, nil, err
 	}
-	c := &Claim{s: s, k: s.kept[i], dropped: s.dropped}
+	c := &Claim{s: s, k: s.kept[i]}
+	s.taken = append(s.taken, c)
 	s.kept = slices.Delete(s.kept, i, i+1)
 	return p, c, nil
 }
 
 // Drop makes the previews that hold a T and match invalid, also one that is
-// taken right now: it does not come back.
+// taken right now: it does not come back. match must not use the Store.
 func Drop[T any](s *Store, match func(T) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -152,9 +144,7 @@ func ofKind(kind string) func(string, any) bool {
 
 func (s *Store) dropLocked(match func(string, any) bool) {
 	s.kept = slices.DeleteFunc(s.kept, func(k kept) bool { return match(k.kind, k.value) })
-	s.dropped++
-	s.drops = append(s.drops, drop{s.dropped, s.now(), match})
-	s.tidyLocked()
+	s.taken = slices.DeleteFunc(s.taken, func(c *Claim) bool { return match(c.k.kind, c.k.value) })
 }
 
 // tidyLocked forgets what is too old or too much.
@@ -163,8 +153,7 @@ func (s *Store) tidyLocked() {
 	if s.total > 0 && len(s.kept) > s.total {
 		s.kept = slices.Delete(s.kept, 0, len(s.kept)-s.total)
 	}
-	// What was taken before such a drop is too old by now anyway.
-	s.drops = slices.DeleteFunc(s.drops, func(d drop) bool { return s.old(d.at) })
+	s.taken = slices.DeleteFunc(s.taken, func(c *Claim) bool { return s.old(c.k.made) })
 }
 
 // old asks both clocks Go keeps: one may stand still while the computer
@@ -199,10 +188,8 @@ func find[T any](s *Store, kind, id string) (int, Preview[T], error) {
 // Claim is a preview that was taken. A nil Claim is that of work without a
 // preview, and does nothing.
 type Claim struct {
-	s       *Store
-	k       kept
-	dropped int
-	settled bool
+	s *Store
+	k kept
 }
 
 // Back keeps the preview again, as old as it is, for work that ended before
@@ -215,15 +202,12 @@ func (c *Claim) Back() {
 	s := c.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if c.settled || s.old(c.k.made) {
+	s.tidyLocked()
+	at := slices.Index(s.taken, c)
+	if at < 0 {
 		return
 	}
-	c.settled = true
-	for _, d := range s.drops {
-		if d.n > c.dropped && d.match(c.k.kind, c.k.value) {
-			return
-		}
-	}
+	s.taken = slices.Delete(s.taken, at, at+1)
 	i := slices.IndexFunc(s.kept, func(k kept) bool { return k.made.After(c.k.made) })
 	if i < 0 {
 		i = len(s.kept)

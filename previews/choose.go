@@ -8,8 +8,9 @@ import (
 )
 
 var (
-	// ErrNothingPicked means that the choice is there, but empty.
-	ErrNothingPicked = errors.New("the choice is empty")
+	// ErrNothingPicked means that the choice is there, but empty, or that the
+	// preview is.
+	ErrNothingPicked = errors.New("nothing is chosen")
 	// ErrNotInPreview means that the choice names what the preview has not.
 	ErrNotInPreview = errors.New("the preview has no such entry")
 	// ErrPickedTwice means that the choice names an entry again.
@@ -29,7 +30,7 @@ func (e *PickError) Unwrap() error { return e.Err }
 // order. A nil only means all of them. A choice can narrow a preview, never
 // widen it, and one mistake in it makes it invalid as a whole.
 func Pick[T comparable](only, known []T) ([]T, error) {
-	if only == nil {
+	if len(known) > 0 && only == nil {
 		return slices.Clone(known), nil
 	}
 	if len(only) == 0 {
@@ -51,7 +52,7 @@ func Pick[T comparable](only, known []T) ([]T, error) {
 	}
 	var out []T
 	for _, id := range known {
-		if !left[id] {
+		if fresh, there := left[id]; there && !fresh {
 			out = append(out, id)
 		}
 	}
