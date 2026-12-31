@@ -44,6 +44,14 @@ one app gets its test here.
 To try a change in an app, use a `go.work` outside the repositories. A `replace` in an app's
 `go.mod` is never committed.
 
+### Cutting a release
+
+1. Add `## vX.Y.Z (YYYY-MM-DD) — a few words` at the top of [CHANGELOG.md](CHANGELOG.md)
+   and say what changed for the apps, what breaks first. Commit it: `changelog for vX.Y.Z`.
+2. When CI is green, tag that commit, signed, with the section as the message, and push
+   the tag. The [release workflow](.github/workflows/release.yml) refuses a tag without a
+   section, tests once more and publishes the notes. Nobody has to approve it.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
