@@ -17,11 +17,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
@@ -155,18 +157,18 @@ func TestTheOldKeyFormat(t *testing.T) {
 	p := filepath.Join(dot, "id_rsa")
 	write(t, p, string(pem.EncodeToMemory(block)))
 	runAgent(t, newKey(t), want)
-	c, err := findCredentials(Config{Timeout: time.Minute})
+	c, err := findCredentials(ctx, Config{Timeout: time.Minute})
 	if err != nil || len(c.keys) != 2 || same(c.keys[0].PublicKey(), public(t, want)) || c.needAgent != nil {
 		t.Fatalf("without a .pub: %+v %v", c, err)
 	}
 	c.close()
 	write(t, p+".pub", string(ssh.MarshalAuthorizedKey(public(t, want))))
-	if c, err = findCredentials(Config{Timeout: time.Minute}); err != nil || !same(c.keys[0].PublicKey(), public(t, want)) {
+	if c, err = findCredentials(ctx, Config{Timeout: time.Minute}); err != nil || !same(c.keys[0].PublicKey(), public(t, want)) {
 		t.Fatalf("%+v %v", c, err)
 	}
 	c.close()
 	runAgent(t, newKey(t))
-	if c, err = findCredentials(Config{Timeout: time.Minute}); err != nil || !slices.Equal(c.needAgent, []string{p}) {
+	if c, err = findCredentials(ctx, Config{Timeout: time.Minute}); err != nil || !slices.Equal(c.needAgent, []string{p}) {
 		t.Fatalf("%+v %v", c, err)
 	}
 	c.close()
@@ -228,13 +230,72 @@ func TestASilentAgent(t *testing.T) {
 		}
 		close(ended)
 	}()
-	if keys, conn, err := agentKeys(20 * time.Millisecond); err == nil || conn != nil || keys != nil {
+	if keys, conn, err := agentKeys(ctx, 20*time.Millisecond); err == nil || conn != nil || keys != nil {
 		t.Errorf("%v", err)
 	}
 	select {
 	case <-ended:
 	case <-time.After(10 * time.Second):
 		t.Error("its connection stays open")
+	}
+}
+
+// The agent waits for a person who is not there.
+func TestAnAgentThatNeverSigns(t *testing.T) {
+	newHome(t)
+	want := newKey(t)
+	a := asking{asked: make(chan struct{}, 9), agreed: make(chan struct{})}
+	defer close(a.agreed)
+	runAgentWith(t, func(ring agent.Agent) agent.Agent { return asking{ring, a.asked, a.agreed} }, want)
+	s := serve(t, &server{}, public(t, want))
+	cfg := s.config(t, s.keys...)
+	cfg.Password, cfg.Timeout = "", 100*time.Millisecond
+	var le *LoginError
+	if _, err := Dial(ctx, cfg); !errors.As(err, &le) || le.Refused {
+		t.Errorf("%v", err)
+	}
+	<-a.asked
+	cfg.Timeout = time.Hour
+	brief, cancel := context.WithCancel(ctx)
+	go func() { <-a.asked; cancel() }()
+	if _, err := Dial(brief, cfg); !errors.Is(err, context.Canceled) {
+		t.Errorf("%v", err)
+	}
+	if _, err := Dial(brief, cfg); !errors.Is(err, context.Canceled) {
+		t.Errorf("%v", err)
+	}
+}
+
+// A wrong passphrase for a key nobody named is told, or the agent has the key.
+func TestAWrongPassphrase(t *testing.T) {
+	dot := newHome(t)
+	want := newKey(t)
+	p := writeKey(t, filepath.Join(dot, "id_ed25519"), want, "secret")
+	var le *LoginError
+	if _, err := findCredentials(ctx, Config{Passphrase: "x", Timeout: time.Minute}); !errors.As(err, &le) || !slices.Equal(le.NeedAgent, []string{p}) {
+		t.Errorf("%v", err)
+	}
+	runAgent(t, newKey(t), want)
+	c, err := findCredentials(ctx, Config{Passphrase: "x", Timeout: time.Minute})
+	if err != nil || !same(c.keys[0].PublicKey(), public(t, want)) || c.needAgent != nil {
+		t.Fatalf("%+v %v", c, err)
+	}
+	c.close()
+}
+
+// sshd counts the keys it is offered.
+func TestTooManyKeys(t *testing.T) {
+	dot := newHome(t)
+	p := writeKey(t, filepath.Join(dot, "id_ed25519"), newKey(t), "secret")
+	runAgent(t, newKey(t), newKey(t), newKey(t), newKey(t))
+	s := serveWith(t, &server{}, &ssh.ServerConfig{MaxAuthTries: 2, PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+		return nil, errors.New("no")
+	}})
+	cfg := s.config(t, s.keys...)
+	cfg.Password = ""
+	var le *LoginError
+	if _, err := Dial(ctx, cfg); !errors.As(err, &le) || !le.Refused || !slices.Equal(le.NeedAgent, []string{p}) {
+		t.Errorf("%v", err)
 	}
 }
 
@@ -287,10 +348,17 @@ func TestHostKeys(t *testing.T) {
 		cfg = one.config(t, k)
 		cfg.AcceptNewHostKey = true
 		before := read(t, cfg.KnownHostsFile)
-		_, err := Dial(ctx, cfg)
-		if err == nil || read(t, cfg.KnownHostsFile) != before {
+		if _, err := Dial(ctx, cfg); !errors.As(err, &hk) || !hk.Changed || read(t, cfg.KnownHostsFile) != before {
 			t.Errorf("a changed key: %v", err)
 		}
+	}
+	cfg = s.config(t)
+	cfg.AcceptNewHostKey = true
+	for _, k := range []crypto.Signer{ed, ec, rs} {
+		write(t, cfg.KnownHostsFile, read(t, cfg.KnownHostsFile)+"@revoked * "+string(ssh.MarshalAuthorizedKey(public(t, k))))
+	}
+	if _, err := Dial(ctx, cfg); !errors.As(err, &hk) || !hk.Revoked || hk.Changed || !strings.Contains(err.Error(), "revoked") {
+		t.Errorf("a revoked key: %v", err)
 	}
 	cfg = serve(t, &server{keys: []crypto.Signer{ed}}, nil).config(t, newKey(t))
 	if _, err := Dial(ctx, cfg); !errors.As(err, &hk) || !hk.Changed {
@@ -310,6 +378,49 @@ func TestHostKeys(t *testing.T) {
 	write(t, cfg.KnownHostsFile, "not a known_hosts line\n")
 	if _, err := Dial(ctx, cfg); err == nil || !strings.Contains(err.Error(), "known_hosts") {
 		t.Errorf("a broken known_hosts: %v", err)
+	}
+}
+
+// Somebody else gets to know the host first, by the same key or another one.
+func TestTwoFirstContacts(t *testing.T) {
+	cfg := Config{KnownHostsFile: filepath.Join(t.TempDir(), "known_hosts"), AcceptNewHostKey: true}
+	var both []*hostKeys
+	for range 3 {
+		h, err := openKnownHosts(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		both = append(both, h)
+	}
+	k, at := public(t, newKey(t)), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 22}
+	for _, h := range both[:2] {
+		if err := h.check("nas.example:22", at, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hk *HostKeyError
+	if err := both[2].check("nas.example:22", at, public(t, newKey(t))); !errors.As(err, &hk) || !hk.Changed {
+		t.Errorf("another key: %v", err)
+	}
+	if n := strings.Count(read(t, cfg.KnownHostsFile), "\n"); n != 1 {
+		t.Errorf("%d lines", n)
+	}
+}
+
+func TestAKnownHostsNobodyCanWrite(t *testing.T) {
+	newHome(t)
+	s := serve(t, &server{}, nil)
+	cfg := s.config(t)
+	cfg.AcceptNewHostKey = true
+	if err := os.Chmod(cfg.KnownHostsFile, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.OpenFile(cfg.KnownHostsFile, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("this user may write everything")
+	}
+	if _, err := Dial(ctx, cfg); err == nil || !strings.Contains(err.Error(), "record the key") {
+		t.Errorf("%v", err)
 	}
 }
 
@@ -430,6 +541,14 @@ func TestSFTP(t *testing.T) {
 		t.Errorf("no SFTP there: %v", err)
 	}
 
+	// The program for files ends at once: that is not the connection.
+	ends := serve(t, &server{endsSFTP: true}, nil)
+	c = dial(t, ends.config(t, ends.keys...))
+	_, err := c.SFTP(ctx)
+	if err == nil || errors.Is(err, ErrDown) || c.Check(err) != err || c.Ready(ctx) != nil { //nolint:errorlint // the very same
+		t.Errorf("%v, then %v", err, c.Ready(ctx))
+	}
+
 	mute := serve(t, &server{silent: true}, nil)
 	cfg = mute.config(t, mute.keys...)
 	cfg.Timeout = 500 * time.Millisecond
@@ -447,10 +566,13 @@ func TestSFTP(t *testing.T) {
 	brief, cancel := context.WithCancel(ctx)
 	c = dial(t, cfg)
 	go func() { <-mute.asked; cancel() }()
-	if _, err := c.SFTP(brief); !errors.Is(err, context.Canceled) {
-		t.Errorf("%v", err)
+	for range 2 {
+		if _, err := c.SFTP(brief); !errors.Is(err, context.Canceled) {
+			t.Errorf("%v", err)
+		}
 	}
-	if _, err := c.SFTP(brief); !errors.Is(err, context.Canceled) {
+	// Whoever comes later did not cancel anything.
+	if err := c.Ready(ctx); !errors.Is(err, ErrDown) || errors.Is(err, context.Canceled) {
 		t.Errorf("%v", err)
 	}
 }
@@ -501,6 +623,21 @@ func TestDown(t *testing.T) {
 	}
 }
 
+// A command that ends without a status died with the connection, or did not.
+func TestACommandWithoutAnEnd(t *testing.T) {
+	newHome(t)
+	s := serve(t, &server{}, nil)
+	c := dial(t, s.config(t, s.keys...))
+	missing := fmt.Errorf("wait: %w", &ssh.ExitMissingError{})
+	if err := c.Check(missing); errors.Is(err, ErrDown) || c.Ready(ctx) != nil {
+		t.Errorf("%v", err)
+	}
+	_ = s.conn.Load().Close()
+	if err := c.Check(missing); !errors.Is(err, ErrDown) {
+		t.Errorf("%v", err)
+	}
+}
+
 // Closing is not the connection failing, and it does not wait for a host that
 // is gone.
 func TestClose(t *testing.T) {
@@ -518,6 +655,17 @@ func TestClose(t *testing.T) {
 	}
 	if err := c.Ready(ctx); !errors.Is(err, ErrDown) {
 		t.Errorf("ready after Close: %v", err)
+	}
+
+	s = serve(t, &server{staysOpen: true}, nil)
+	c = dial(t, s.config(t, s.keys...))
+	files(t, c)
+	start := time.Now()
+	if err := c.Close(); err != nil {
+		t.Error(err)
+	}
+	if d := time.Since(start); d < closeGrace || d > 5*time.Second {
+		t.Errorf("a host that does not end the session: %s", d)
 	}
 }
 
@@ -539,6 +687,8 @@ func TestLost(t *testing.T) {
 		"failure":             {&sftp.StatusError{Code: 4}, false},
 		"a caller's limit":    {fmt.Errorf("copy: %w", context.DeadlineExceeded), false},
 		"a caller that stops": {context.Canceled, false},
+		"a full disk":         {&os.PathError{Op: "write", Err: syscall.ENOSPC}, false},
+		"a file for a folder": {&os.PathError{Op: "mkdir", Err: syscall.ENOTDIR}, false},
 		"a command":           {&ssh.ExitError{}, false},
 		"anything else":       {errors.New("boom"), false},
 	} {

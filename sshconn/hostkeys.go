@@ -27,10 +27,15 @@ type HostKeyError struct {
 	// Changed says that the host is known, by another key. That is what
 	// somebody in between looks like, so no option accepts it.
 	Changed bool
+	// Revoked says that known_hosts forbids the key. No option accepts it either.
+	Revoked bool
 	Err     error
 }
 
 func (e *HostKeyError) Error() string {
+	if e.Revoked {
+		return fmt.Sprintf("the key of %s is revoked in %s", e.Addr, e.File)
+	}
 	if e.Changed {
 		return fmt.Sprintf("the key of %s is not the one in %s: it was set up anew, or something else answers in its place", e.Addr, e.File)
 	}
@@ -72,33 +77,59 @@ func openKnownHosts(cfg Config) (*hostKeys, error) {
 }
 
 func (h *hostKeys) check(addr string, remote net.Addr, key ssh.PublicKey) error {
-	err := h.strict(addr, remote, key)
+	err := h.verdict(h.strict, addr, remote, key)
+	var hk *HostKeyError
+	if h.acceptNew && errors.As(err, &hk) && !hk.Changed && !hk.Revoked {
+		return h.remember(addr, remote, key)
+	}
+	return err
+}
+
+func (h *hostKeys) verdict(strict ssh.HostKeyCallback, addr string, remote net.Addr, key ssh.PublicKey) error {
+	err := strict(addr, remote, key)
 	if err == nil {
 		return nil
 	}
 	var ke *knownhosts.KeyError
-	unknown := errors.As(err, &ke) && len(ke.Want) == 0
-	if unknown && h.acceptNew {
-		if err := remember(h.file, addr, key); err != nil {
-			return fmt.Errorf("record the key of %s: %w", addr, err)
-		}
-		return nil
+	var revoked *knownhosts.RevokedError
+	switch {
+	case errors.As(err, &revoked):
+		return &HostKeyError{Addr: addr, File: h.file, Revoked: true, Err: err}
+	case errors.As(err, &ke):
+		return &HostKeyError{Addr: addr, File: h.file, Changed: len(ke.Want) > 0, Err: err}
 	}
-	return &HostKeyError{Addr: addr, File: h.file, Changed: ke != nil && !unknown, Err: err}
+	return fmt.Errorf("check the key of %s: %w", addr, err)
 }
 
 // recording keeps two connections of this process from writing at once.
 var recording sync.Mutex
 
-func remember(file, addr string, key ssh.PublicKey) (err error) {
+// remember writes down a host that is new, unless somebody else did since the
+// file was read. Then that one counts.
+func (h *hostKeys) remember(addr string, remote net.Addr, key ssh.PublicKey) error {
 	recording.Lock()
 	defer recording.Unlock()
+	strict, err := knownhosts.New(h.file)
+	if err == nil {
+		err = h.verdict(strict, addr, remote, key)
+		var hk *HostKeyError
+		if err == nil || errors.As(err, &hk) && (hk.Changed || hk.Revoked) {
+			return err
+		}
+	}
+	if err := appendLine(h.file, knownhosts.Line([]string{addr}, key)); err != nil {
+		return fmt.Errorf("record the key of %s: %w", addr, err)
+	}
+	return nil
+}
+
+func appendLine(file, line string) (err error) {
 	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	line := knownhosts.Line([]string{addr}, key) + "\n"
+	line += "\n"
 	// A last line without its end would swallow this one, and break both.
 	if size, err := f.Seek(0, io.SeekEnd); err == nil && size > 0 {
 		last := make([]byte, 1)

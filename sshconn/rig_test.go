@@ -125,6 +125,11 @@ func listenUnix(t *testing.T) net.Listener {
 
 func runAgent(t *testing.T, keys ...crypto.PrivateKey) {
 	t.Helper()
+	runAgentWith(t, func(a agent.Agent) agent.Agent { return a }, keys...)
+}
+
+func runAgentWith(t *testing.T, change func(agent.Agent) agent.Agent, keys ...crypto.PrivateKey) {
+	t.Helper()
 	ring := agent.NewKeyring()
 	for _, k := range keys {
 		if err := ring.Add(agent.AddedKey{PrivateKey: k}); err != nil {
@@ -138,7 +143,7 @@ func runAgent(t *testing.T, keys ...crypto.PrivateKey) {
 			if err != nil {
 				return
 			}
-			go func() { _ = agent.ServeAgent(ring, c); _ = c.Close() }()
+			go func() { _ = agent.ServeAgent(change(ring), c); _ = c.Close() }()
 		}
 	}()
 }
@@ -154,6 +159,8 @@ type server struct {
 	keepalives atomic.Int32
 	mute       atomic.Bool // takes keepalives without an answer
 	noSFTP     bool
+	endsSFTP   bool          // takes the request, and ends the session at once
+	staysOpen  bool          // the session does, after the app ended it
 	silent     bool          // never answers a request for SFTP
 	asked      chan struct{} // hears of each
 	conn       atomic.Pointer[ssh.ServerConn]
@@ -245,10 +252,14 @@ func (s *server) handle(raw net.Conn, cfg *ssh.ServerConfig) {
 				}
 				ok := req.Type == "subsystem" && strings.HasSuffix(string(req.Payload), "sftp") && !s.noSFTP
 				_ = req.Reply(ok, nil)
-				if ok {
+				if ok && s.endsSFTP {
+					_ = ch.Close()
+				} else if ok {
 					go func() {
 						_ = sftp.NewRequestServer(ch, sftp.InMemHandler()).Serve()
-						_ = ch.Close() // as sshd does
+						if !s.staysOpen {
+							_ = ch.Close() // as sshd does
+						}
 					}()
 				}
 			}
@@ -268,4 +279,21 @@ func (s *server) config(t *testing.T, known ...crypto.Signer) Config {
 	kh := filepath.Join(t.TempDir(), "known_hosts")
 	write(t, kh, strings.Join(lines, ""))
 	return Config{Host: "127.0.0.1", Port: s.port, User: "me", Password: "pw", KnownHostsFile: kh, Timeout: 10 * time.Second}
+}
+
+// asking is an agent that waits for a person before it signs.
+type asking struct {
+	agent.Agent
+	asked  chan struct{}
+	agreed chan struct{}
+}
+
+func (a asking) Sign(k ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	a.asked <- struct{}{}
+	<-a.agreed
+	return a.Agent.Sign(k, data)
+}
+
+func (a asking) SignWithFlags(k ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+	return a.Sign(k, data)
 }

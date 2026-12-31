@@ -2,9 +2,10 @@ package sshconn
 
 import (
 	"bytes"
+	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -37,7 +38,13 @@ type credentials struct {
 	// does not hold.
 	needAgent []string
 	// agent is what its keys sign through, nil without one.
-	agent io.Closer
+	agent net.Conn
+}
+
+func (c *credentials) until(t time.Time) {
+	if c.agent != nil {
+		_ = c.agent.SetDeadline(t)
+	}
 }
 
 func (c *credentials) close() {
@@ -60,8 +67,14 @@ func same(a, b ssh.PublicKey) bool { return bytes.Equal(a.Marshal(), b.Marshal()
 // usual are the keys ssh itself looks for in ~/.ssh.
 var usual = []string{"id_ed25519", "id_ecdsa", "id_rsa"}
 
-func findCredentials(cfg Config) (*credentials, error) {
-	held, conn, agentErr := agentKeys(cfg.Timeout)
+func findCredentials(ctx context.Context, cfg Config) (*credentials, error) {
+	held, conn, agentErr := agentKeys(ctx, cfg.Timeout)
+	if err := ctx.Err(); err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, err
+	}
 	c := &credentials{agent: conn}
 	files, named := []string{expandHome(cfg.KeyFile)}, cfg.KeyFile != ""
 	if !named {
@@ -79,7 +92,7 @@ func findCredentials(cfg Config) (*credentials, error) {
 		case err != nil && named:
 			c.close()
 			return nil, &KeyError{p, err}
-		case err != nil:
+		case err != nil && !errors.Is(err, x509.IncorrectPasswordError):
 		case signer != nil:
 			fromFiles = append(fromFiles, signer)
 		default: // the agent has to have it
@@ -108,8 +121,8 @@ func findCredentials(cfg Config) (*credentials, error) {
 	return c, nil
 }
 
-// readKey is the key in a file. One with a passphrase that was not given has
-// no signer, and its public half if the file or the .pub beside it tells.
+// readKey is the key in a file. One with a passphrase that was not given, or
+// wrong, has no signer, and its public half if the file or the .pub beside it tells.
 func readKey(p, passphrase string) (ssh.Signer, ssh.PublicKey, error) {
 	buf, err := os.ReadFile(p)
 	if err != nil {
@@ -120,32 +133,36 @@ func readKey(p, passphrase string) (ssh.Signer, ssh.PublicKey, error) {
 	if !errors.As(err, &encrypted) {
 		return signer, nil, err
 	}
+	err = nil
 	if passphrase != "" {
-		signer, err = ssh.ParsePrivateKeyWithPassphrase(buf, []byte(passphrase))
-		return signer, nil, err
-	}
-	if encrypted.PublicKey != nil {
-		return nil, encrypted.PublicKey, nil
-	}
-	if buf, err = os.ReadFile(p + ".pub"); err == nil {
-		if pub, _, _, _, err := ssh.ParseAuthorizedKey(buf); err == nil {
-			return nil, pub, nil
+		if signer, err = ssh.ParsePrivateKeyWithPassphrase(buf, []byte(passphrase)); err == nil {
+			return signer, nil, nil
 		}
 	}
-	return nil, nil, nil
+	if encrypted.PublicKey != nil {
+		return nil, encrypted.PublicKey, err
+	}
+	if buf, e := os.ReadFile(p + ".pub"); e == nil {
+		if pub, _, _, _, e := ssh.ParseAuthorizedKey(buf); e == nil {
+			return nil, pub, err
+		}
+	}
+	return nil, nil, err
 }
 
 // agentKeys are the keys of the running ssh-agent. One that does not answer
-// within limit is given up.
-func agentKeys(limit time.Duration) ([]ssh.Signer, io.Closer, error) {
+// within limit is given up. Whoever signs with them sets a new limit.
+func agentKeys(ctx context.Context, limit time.Duration) ([]ssh.Signer, net.Conn, error) {
 	sock := os.Getenv("SSH_AUTH_SOCK")
 	if sock == "" {
 		return nil, nil, nil
 	}
-	conn, err := net.DialTimeout("unix", sock, limit)
+	d := net.Dialer{Timeout: limit}
+	conn, err := d.DialContext(ctx, "unix", sock)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ssh-agent: %w", err)
 	}
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 	keys, err := func() ([]ssh.Signer, error) {
 		if err := conn.SetDeadline(time.Now().Add(limit)); err != nil {
 			return nil, err
@@ -156,8 +173,6 @@ func agentKeys(limit time.Duration) ([]ssh.Signer, io.Closer, error) {
 		_ = conn.Close()
 		return nil, nil, fmt.Errorf("ssh-agent: %w", err)
 	}
-	// Signing may wait for the person to agree; the login has its own limit.
-	_ = conn.SetDeadline(time.Time{})
 	return keys, conn, nil
 }
 

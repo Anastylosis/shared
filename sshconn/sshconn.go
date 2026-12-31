@@ -49,7 +49,8 @@ type Config struct {
 // LoginError is a login that failed.
 type LoginError struct {
 	Addr string // empty if there was nothing to log in with
-	// Refused says that the host took none of what was offered.
+	// Refused says that the host took none of what was offered. A host that
+	// just hangs up may have meant that too.
 	Refused bool
 	// NeedAgent are the key files that have a passphrase and are not in
 	// ssh-agent. One of them may be the key the host wants.
@@ -107,7 +108,7 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	if cfg.KeepAlive <= 0 {
 		cfg.KeepAlive = 30 * time.Second
 	}
-	creds, err := findCredentials(cfg)
+	creds, err := findCredentials(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -143,16 +144,24 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 func login(ctx context.Context, raw net.Conn, addr string, cfg Config, creds *credentials, hosts *hostKeys) (*ssh.Client, error) {
 	// The handshake has no limit of its own, and a host half asleep may take
 	// the connection and then say nothing. The limit is lifted afterwards.
-	if err := raw.SetDeadline(time.Now().Add(cfg.Timeout)); err != nil {
+	// The agent has the same limit: while it waits for a person to agree or to
+	// touch a key, nothing looks at the network.
+	limit := time.Now().Add(cfg.Timeout)
+	if err := raw.SetDeadline(limit); err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	creds.until(limit)
+	stop := context.AfterFunc(ctx, func() {
+		_ = raw.Close()
+		creds.close()
+	})
 	defer stop()
+	algorithms := hosts.algorithms(addr, raw.RemoteAddr())
 	sc, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{
 		User:              cfg.User,
 		Auth:              creds.methods(cfg.Password),
 		HostKeyCallback:   hosts.check,
-		HostKeyAlgorithms: hosts.algorithms(addr, raw.RemoteAddr()),
+		HostKeyAlgorithms: algorithms,
 		Timeout:           cfg.Timeout,
 	})
 	if err != nil {
@@ -160,17 +169,28 @@ func login(ctx context.Context, raw net.Conn, addr string, cfg Config, creds *cr
 		if errors.As(err, &hk) {
 			return nil, hk
 		}
+		var none *ssh.AlgorithmNegotiationError
+		if errors.As(err, &none) && none.What == "host key" && algorithms != nil {
+			// It has no key of the type it is known by.
+			return nil, &HostKeyError{Addr: addr, File: hosts.file, Changed: true, Err: err}
+		}
 		if ctx.Err() != nil {
 			return nil, &LoginError{Addr: addr, Err: ctx.Err()}
 		}
 		e := &LoginError{Addr: addr, Err: err}
-		// x/crypto has no type for this. A host that has seen too many bad
-		// logins may also just hang up.
-		e.Refused = strings.Contains(err.Error(), "unable to authenticate")
+		// There is no type for this. OpenSSH counts the keys, and hangs up with
+		// the second of these.
+		for _, text := range []string{"unable to authenticate", "too many authentication"} {
+			e.Refused = e.Refused || strings.Contains(strings.ToLower(err.Error()), text)
+		}
 		if e.Refused || errors.Is(err, io.EOF) {
 			e.NeedAgent = creds.needAgent
 		}
 		return nil, e
+	}
+	if !stop() {
+		_ = sc.Close()
+		return nil, &LoginError{Addr: addr, Err: ctx.Err()}
 	}
 	if err := raw.SetDeadline(time.Time{}); err != nil {
 		_ = sc.Close()
@@ -195,7 +215,8 @@ func (c *Conn) SFTP(ctx context.Context, opts ...sftp.ClientOption) (*sftp.Clien
 	ctx, cancel := context.WithTimeoutCause(ctx, c.timeout, fmt.Errorf("no answer within %s", c.timeout))
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() {
-		c.lost(context.Cause(ctx))
+		// Only the text: later callers are not the ones that gave up.
+		c.lost(fmt.Errorf("SFTP did not start: %v", context.Cause(ctx))) //nolint:errorlint // see above
 		_ = c.client.Close()
 	})
 	s, err := sftp.NewClient(c.client, opts...)
@@ -206,7 +227,15 @@ func (c *Conn) SFTP(ctx context.Context, opts ...sftp.ClientOption) (*sftp.Clien
 		return nil, fmt.Errorf("start SFTP on %s: %w", c.label, context.Cause(ctx))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("start SFTP on %s: %w", c.label, c.Check(err))
+		// It looks the same whether the connection ended or only the program
+		// the host started for this.
+		if down := c.probe(); down != nil {
+			return nil, down
+		}
+		if Lost(err) {
+			err = errors.New("the host ended it at once")
+		}
+		return nil, fmt.Errorf("start SFTP on %s: %w", c.label, err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -227,12 +256,21 @@ func (c *Conn) keepAlive(every time.Duration) {
 			return
 		case <-tick.C:
 		}
-		if err := c.alive(every); err != nil {
-			c.lost(fmt.Errorf("keepalive: %w", err))
-			_ = c.client.Close() // ends what waits for an answer
+		if c.probeFor(every) != nil {
 			return
 		}
 	}
+}
+
+// probe asks the host once, and returns what Ready does after that.
+func (c *Conn) probe() error { return c.probeFor(c.timeout) }
+
+func (c *Conn) probeFor(limit time.Duration) error {
+	if err := c.alive(limit); err != nil {
+		c.lost(fmt.Errorf("keepalive: %w", err))
+		_ = c.client.Close() // ends what waits for an answer
+	}
+	return c.Ready(context.Background())
 }
 
 func (c *Conn) alive(limit time.Duration) error {
@@ -297,6 +335,14 @@ func (c *Conn) downErr(cause error) error {
 // as it is. The end of a file, io.EOF, looks like the end of a connection, so
 // it must not get here.
 func (c *Conn) Check(err error) error {
+	var missing *ssh.ExitMissingError
+	if errors.As(err, &missing) {
+		// A command that ended without a word, or with the connection.
+		if down := c.probe(); down != nil {
+			return down
+		}
+		return err
+	}
 	if errors.Is(err, ErrDown) || !Lost(err) {
 		return err
 	}
@@ -320,8 +366,9 @@ func Lost(err error) bool {
 	if errors.As(err, &st) {
 		return st.FxCode() == sftp.ErrSSHFxConnectionLost || st.FxCode() == sftp.ErrSSHFxNoConnection
 	}
-	var ne net.Error
-	return errors.As(err, &ne)
+	// Not net.Error, which a full disk or a folder that is a file is as well.
+	var op *net.OpError
+	return errors.As(err, &op)
 }
 
 // closeGrace is how long Close waits for the host to end the file sessions.
