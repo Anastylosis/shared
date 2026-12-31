@@ -1,8 +1,12 @@
 # shared
 
+[![CI](https://github.com/Anastylosis/shared/actions/workflows/ci.yml/badge.svg)](https://github.com/Anastylosis/shared/actions/workflows/ci.yml)
+
 Go packages that the Anastylosis apps have in common. **They are for those apps and
 nobody else: this module stays at v0, promises nothing and may break at any release.**
 The licence lets you use it all the same; copying the few files you need is the better way.
+
+## What it covers
 
 | Package | What it is |
 |---|---|
@@ -39,5 +43,7 @@ one app gets its test here.
 
 To try a change in an app, use a `go.work` outside the repositories. A `replace` in an app's
 `go.mod` is never committed.
+
+## License
 
 MIT, see [LICENSE](LICENSE).
