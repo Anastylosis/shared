@@ -518,3 +518,196 @@ func TestCloseMeetsStart(t *testing.T) {
 		}
 	}
 }
+
+// Whoever sees a job end can start the next one, without a line.
+func TestThePlaceIsFreeWhenTheJobIsOver(t *testing.T) {
+	for range 20000 {
+		r := New(Options{})
+		hold := make(chan struct{})
+		j := start(t, r, Spec{}, work(hold, 1, nil))
+		go close(hold)
+		<-j.Over()
+		if _, err := r.Start(ctx, "next", Spec{}, work(closed, 1, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBusyWithoutAJob(t *testing.T) {
+	r := New(Options{})
+	leave, err := r.Join(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var full *FullError
+	if _, err := r.Start(ctx, "x", Spec{}, work(closed, 1, nil)); !errors.As(err, &full) || len(full.Jobs) != 0 || err.Error() != "other work is going on" {
+		t.Errorf("%v", err)
+	}
+	leave()
+}
+
+// The job that runs ends while Close is at those in line.
+func TestNoneBeginsAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(Options{Waiting: 5})
+		hold := make(chan struct{})
+		first := start(t, r, Spec{}, work(hold, nil, nil))
+		end := Spec{NeverBegan: func() {
+			select {
+			case <-hold:
+			default:
+				close(hold)
+				<-first.Over()
+				time.Sleep(time.Millisecond)
+			}
+		}}
+		var waiting []*Job
+		for range 3 {
+			waiting = append(waiting, start(t, r, end, func(_ context.Context, j *Job) (any, error) {
+				t.Error("it runs")
+				return nil, j.Begin()
+			}))
+		}
+		<-r.Close()
+		for _, j := range waiting {
+			if v := is(t, j, Stopped); !errors.Is(v.Told, ErrClosed) || !errors.Is(v.Err, ErrClosed) {
+				t.Errorf("%+v", v)
+			}
+		}
+	})
+}
+
+// Once a preview was given back, nothing may change any more.
+func TestNoBeginAfterNeverBegan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(Options{})
+		var self *Job
+		var late error
+		j, _ := r.Start(ctx, "x", Spec{Begins: true, NeverBegan: func() {
+			late = self.Begin()
+			self.Progress("late", 1, 2)
+		}}, func(_ context.Context, j *Job) (any, error) {
+			self = j
+			return nil, errors.New("no")
+		})
+		<-j.Over()
+		j.Phase("later", 1)
+		j.Step("latest")
+		if v := is(t, j, Failed); late == nil || v.Began || v.Doing != "" || j.Begin() == nil {
+			t.Errorf("%v %+v", late, v)
+		}
+	})
+}
+
+// Callbacks may use the Registry, and may end badly.
+func TestCallbacks(t *testing.T) {
+	for name, back := range map[string]func(*Registry, *Job){
+		"Stop":  func(r *Registry, j *Job) { r.Stop(j) },
+		"Close": func(r *Registry, _ *Job) { r.Close() },
+		"List":  func(r *Registry, _ *Job) { r.List() },
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			r := New(Options{Waiting: 1})
+			start(t, r, Spec{}, obedient)
+			var j *Job
+			j = start(t, r, Spec{NeverBegan: func() { back(r, j) }}, obedient)
+			r.Stop(j)
+			<-j.Over()
+			<-r.Close()
+			t.Log(name)
+		})
+	}
+	synctest.Test(t, func(t *testing.T) {
+		r := New(Options{Panicked: func(View, *PanicError) { runtime.Goexit() }})
+		j := start(t, r, Spec{}, func(context.Context, *Job) (any, error) { panic("x") })
+		<-j.Over()
+		is(t, j, Failed)
+		<-r.Close()
+	})
+}
+
+// Close waits for a preview that is being given back.
+func TestCloseWaitsForNeverBegan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(Options{Waiting: 1})
+		start(t, r, Spec{}, obedient)
+		back := false
+		j := start(t, r, Spec{NeverBegan: func() { time.Sleep(time.Second); back = true }}, obedient)
+		go r.Stop(j)
+		synctest.Wait()
+		<-r.Close()
+		if !back {
+			t.Error("idle, with a preview not given back yet")
+		}
+	})
+}
+
+func TestTold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(Options{})
+		j := start(t, r, Spec{}, func(ctx context.Context, _ *Job) (any, error) { <-ctx.Done(); return "half", nil })
+		if v := j.View(); v.Told != nil {
+			t.Errorf("%+v", v)
+		}
+		r.Stop(j)
+		<-j.Over()
+		if v := is(t, j, Done); !errors.Is(v.Told, ErrStopped) || v.Result != "half" {
+			t.Errorf("%+v", v)
+		}
+		j = start(t, r, Spec{}, work(closed, 1, nil))
+		<-j.Over()
+		r.Stop(j)
+		if v := is(t, j, Done); v.Told != nil {
+			t.Errorf("%+v", v)
+		}
+	})
+}
+
+// What a call answers itself takes no place from what others may ask for.
+func TestForgottenJobsPushNothingOut(t *testing.T) {
+	r := New(Options{Forget: true, Keep: 1, Parallel: 2})
+	first := start(t, r, Spec{}, work(closed, "result", nil))
+	<-first.Over()
+	for range 5 {
+		if _, err := r.Run(ctx, "quick", Spec{}, Patience{Most: time.Minute}, work(closed, 1, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l := r.List(); len(l) != 1 || l[0].Result != "result" {
+		t.Errorf("%+v", l)
+	}
+	// One whose call was cancelled is remembered.
+	c, cancel := context.WithCancel(ctx)
+	j, err := r.Run(c, "x", Spec{}, Patience{Most: time.Minute}, func(ctx context.Context, _ *Job) (any, error) {
+		cancel()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	<-j.Over()
+	if _, err := r.Find(j.View().ID); err != nil {
+		t.Error(err)
+	}
+}
+
+// A call that is cancelled as its patience ends still takes its job with it.
+func TestCancelledAtTheLastMoment(t *testing.T) {
+	for range 50 {
+		synctest.Test(t, func(t *testing.T) {
+			r := New(Options{})
+			c, cancel := context.WithCancel(ctx)
+			defer cancel()
+			j, err := r.Run(c, "x", Spec{}, Patience{Most: 25 * time.Second, Every: 24 * time.Second, Tell: func(View) {
+				cancel()
+				time.Sleep(2 * time.Second)
+			}}, obedient)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%v", err)
+			}
+			r.Stop(j)
+			<-j.Over()
+		})
+	}
+}

@@ -19,7 +19,7 @@ import (
 
 var (
 	// ErrClosed means that the registry is closed. It is also the cause in
-	// the context of a job that is stopped by that.
+	// the context of a job that is stopped by that, and by nothing before.
 	ErrClosed = errors.New("no jobs are taken any more")
 	// ErrStopped is the cause in the context of a job somebody stopped.
 	ErrStopped = errors.New("the job was stopped")
@@ -28,10 +28,13 @@ var (
 )
 
 // FullError means that no more work can wait in line. Jobs are those that run
-// or wait, oldest first.
+// or wait, oldest first; there may be none when a Join has the turn.
 type FullError struct{ Jobs []View }
 
 func (e *FullError) Error() string {
+	if len(e.Jobs) == 0 {
+		return "other work is going on"
+	}
 	return fmt.Sprintf("%d jobs are running or waiting already", len(e.Jobs))
 }
 
@@ -89,6 +92,10 @@ type View struct {
 	Created, Started, Ended time.Time // zero until then
 	Elapsed                 time.Duration
 
+	// Told is why the job was told to stop: ErrStopped, ErrClosed or nil. Work
+	// that then returns no error is Done all the same, perhaps with a part.
+	Told error
+
 	// Result is what the work returned. It may come with an Err: what was
 	// done until then.
 	Result any
@@ -106,7 +113,7 @@ type Spec struct {
 	NeverBegan func()
 	// Begins promises that the work calls Begin before it changes anything.
 	// NeverBegan is then also called for work that failed or was stopped
-	// before that.
+	// before that, and Begin fails from then on.
 	Begins bool
 	// KeepOnCancel lets the job go on when the call that waits for it in Run
 	// is cancelled, which apps also do when they lose patience.
@@ -126,7 +133,11 @@ type Job struct {
 	cancel context.CancelCauseFunc
 	over   chan struct{} // closed when v is final
 
-	v View // guarded by r.mu; its State is never Stopping
+	// These are guarded by r.mu. The State in v is never Stopping. settled is
+	// set once the outcome is known, a little before v is final. held is a job
+	// of a Run that may forget it, which does not count for Keep until then.
+	v             View
+	settled, held bool
 }
 
 // Registry holds jobs and lets them run in the order they came.
@@ -134,12 +145,13 @@ type Registry struct {
 	o       Options
 	prefix  string
 	closing chan struct{}
-	idle    chan struct{} // closed when the registry is, and no turn is taken
+	idle    chan struct{} // closed when the registry is, and nothing goes on
 
 	mu     sync.Mutex
 	closed bool
 	last   int
 	taken  int     // turns
+	ending int     // jobs out of the line whose NeverBegan may still run
 	line   []*turn // those that wait for one
 	jobs   []*Job  // oldest first
 	ended  []*Job  // in the order they ended
@@ -167,14 +179,18 @@ func New(o Options) *Registry {
 // Start puts work in line and does not wait for it. It fails with ErrClosed, a
 // *FullError or the error of ctx.
 func (r *Registry) Start(ctx context.Context, kind string, s Spec, work Work) (*Job, error) {
-	j, err := r.enter(ctx, kind, s, work)
+	return r.start(ctx, kind, s, work, false)
+}
+
+func (r *Registry) start(ctx context.Context, kind string, s Spec, work Work, held bool) (*Job, error) {
+	j, err := r.enter(ctx, kind, s, work, held)
 	if err != nil && s.NeverBegan != nil {
 		s.NeverBegan()
 	}
 	return j, err
 }
 
-func (r *Registry) enter(ctx context.Context, kind string, s Spec, work Work) (*Job, error) {
+func (r *Registry) enter(ctx context.Context, kind string, s Spec, work Work, held bool) (*Job, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -198,7 +214,7 @@ func (r *Registry) enter(ctx context.Context, kind string, s Spec, work Work) (*
 		}
 	}
 	r.last++
-	j := &Job{r: r, spec: s, work: work, over: make(chan struct{}), v: View{
+	j := &Job{r: r, spec: s, work: work, held: held, over: make(chan struct{}), v: View{
 		ID: fmt.Sprintf("%s-%d", r.prefix, r.last), Kind: kind, State: Waiting, Detail: s.Detail, Created: time.Now(),
 	}}
 	j.ctx, j.cancel = context.WithCancelCause(context.WithoutCancel(ctx))
@@ -208,9 +224,9 @@ func (r *Registry) enter(ctx context.Context, kind string, s Spec, work Work) (*
 	return j, nil
 }
 
-// nextLocked hands out the turns that are free.
+// nextLocked hands out the turns that are free, or says that all is quiet.
 func (r *Registry) nextLocked() {
-	for r.taken < r.o.Parallel && len(r.line) > 0 {
+	for !r.closed && r.taken < r.o.Parallel && len(r.line) > 0 {
 		t := r.line[0]
 		r.line = slices.Delete(r.line, 0, 1)
 		r.taken++
@@ -221,7 +237,7 @@ func (r *Registry) nextLocked() {
 		t.j.v.State, t.j.v.Started = Running, time.Now()
 		go r.run(t.j)
 	}
-	if r.closed && r.taken == 0 {
+	if r.closed && r.taken+r.ending == 0 {
 		select {
 		case <-r.idle:
 		default:
@@ -240,9 +256,10 @@ func (r *Registry) leave() {
 func (r *Registry) run(j *Job) {
 	var result any
 	err := errors.New("the work ended its goroutine")
-	// In a defer, since work may also panic or call runtime.Goexit.
+	// In defers, since work may also panic or call runtime.Goexit, and so may
+	// Panicked.
 	defer func() {
-		defer r.leave()
+		defer func() { r.end(j, result, err) }()
 		if v := recover(); v != nil {
 			p := &PanicError{v, debug.Stack()}
 			result, err = nil, p
@@ -250,36 +267,54 @@ func (r *Registry) run(j *Job) {
 				r.o.Panicked(j.View(), p)
 			}
 		}
-		r.end(j, result, err)
 	}()
 	result, err = j.work(j.ctx, j)
 }
 
-// end makes j final. Only one caller gets here: the one that ran it, or the
-// one that took it out of the line.
+// end makes j final and frees its place. Only one caller gets here: the one
+// that ran it, or the one that took it out of the line.
 func (r *Registry) end(j *Job, result any, err error) {
 	r.mu.Lock()
+	ran := j.v.State != Waiting
+	told := context.Cause(j.ctx)
 	state := Done
 	var p *PanicError
 	switch {
-	case j.v.State == Waiting:
+	case !ran:
 		state = Stopped
-	case err != nil && j.ctx.Err() != nil && !errors.As(err, &p):
+	case err != nil && told != nil && !errors.As(err, &p):
 		state = Stopped
 	case err != nil:
 		state = Failed
 	}
-	unused := j.v.State == Waiting || j.spec.Begins && !j.v.Began && state != Done
+	unused := !ran || j.spec.Begins && !j.v.Began && state != Done
+	j.settled = true
 	r.mu.Unlock()
+
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		j.v.State, j.v.Result, j.v.Err, j.v.Told, j.v.Ended = state, result, err, told, time.Now()
+		j.cancel(nil)
+		if !j.held {
+			r.keepLocked(j)
+		}
+		// Whoever sees the job end finds its place free.
+		if ran {
+			r.taken--
+		} else {
+			r.ending--
+		}
+		close(j.over)
+		r.nextLocked()
+	}()
 	if unused && j.spec.NeverBegan != nil {
 		j.spec.NeverBegan()
 	}
+}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	j.v.State, j.v.Result, j.v.Err, j.v.Ended = state, result, err, time.Now()
-	j.cancel(nil)
-	close(j.over)
+// keepLocked remembers a job that has ended, in place of the oldest.
+func (r *Registry) keepLocked(j *Job) {
 	r.ended = append(r.ended, j)
 	if len(r.ended) > r.o.Keep {
 		r.forgetLocked(r.ended[0])
@@ -292,44 +327,47 @@ func (r *Registry) forgetLocked(j *Job) {
 	r.jobs = slices.DeleteFunc(r.jobs, is)
 }
 
-// Stop tells a job to end. One that still waits in line ends here and now;
-// for one that runs, Wait says when it has. A job that has ended stays as it is.
-func (r *Registry) Stop(j *Job) { r.stop(j, ErrStopped) }
-
-func (r *Registry) stop(j *Job, cause error) {
+// Stop tells a job to end. One that still waits in line never runs, and one that
+// runs ends when its work does; Over says when. A job that has ended stays as
+// it is.
+func (r *Registry) Stop(j *Job) {
 	r.mu.Lock()
-	j.cancel(cause)
+	j.cancel(ErrStopped)
 	i := slices.IndexFunc(r.line, func(t *turn) bool { return t.j == j })
 	if i >= 0 {
 		r.line = slices.Delete(r.line, i, i+1)
+		r.ending++
 	}
-	waits := j.v.State == Waiting
 	r.mu.Unlock()
-	switch {
-	case i >= 0:
-		r.end(j, nil, cause)
-	case waits: // another caller is ending it
-		<-j.over
+	if i >= 0 {
+		r.end(j, nil, ErrStopped)
 	}
 }
 
-// Close stops every job and takes no more. The channel is closed once nothing
-// runs any more.
+// Close stops every job and takes no more; none of those in line begins. The
+// channel is closed once nothing runs any more.
 func (r *Registry) Close() <-chan struct{} {
 	r.mu.Lock()
+	var out []*Job
 	if !r.closed {
 		r.closed = true
 		close(r.closing)
+		for _, t := range r.line {
+			if t.j != nil {
+				out = append(out, t.j)
+			}
+		}
+		r.line = slices.DeleteFunc(r.line, func(t *turn) bool { return t.j != nil })
+		r.ending += len(out)
+		for _, j := range r.jobs {
+			j.cancel(ErrClosed)
+		}
+		r.nextLocked()
 	}
-	jobs := slices.Clone(r.jobs)
 	r.mu.Unlock()
-	// The last in line first, so that none gets its turn on the way.
-	for _, j := range slices.Backward(jobs) {
-		r.stop(j, ErrClosed)
+	for _, j := range out {
+		r.end(j, nil, ErrClosed)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.nextLocked()
 	return r.idle
 }
 
@@ -400,17 +438,21 @@ func (r *Registry) Wait(ctx context.Context, j *Job, p Patience) error {
 		case <-j.over:
 			return nil
 		case <-timer.C:
-			return nil
+			return j.unlessOver(ctx)
 		case <-ctx.Done():
-			select {
-			case <-j.over:
-				return nil
-			default:
-				return ctx.Err()
-			}
+			return j.unlessOver(ctx)
 		case <-tick:
 			p.Tell(j.View())
 		}
+	}
+}
+
+func (j *Job) unlessOver(ctx context.Context) error {
+	select {
+	case <-j.over:
+		return nil
+	default:
+		return ctx.Err()
 	}
 }
 
@@ -418,22 +460,32 @@ func (r *Registry) Wait(ctx context.Context, j *Job, p Patience) error {
 // with it, unless the Spec keeps it; the error is then that of ctx. How the
 // job itself went is in its View.
 func (r *Registry) Run(ctx context.Context, kind string, s Spec, p Patience, work Work) (*Job, error) {
-	j, err := r.Start(ctx, kind, s, work)
+	j, err := r.start(ctx, kind, s, work, r.o.Forget)
 	if err != nil {
 		return nil, err
 	}
-	if err := r.Wait(ctx, j, p); err != nil {
-		if !s.KeepOnCancel {
-			r.Stop(j)
-		}
-		return j, err
+	if r.o.Forget {
+		defer func() { r.release(j, err == nil) }()
 	}
-	if r.o.Forget && j.View().State.Final() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
+	if err = r.Wait(ctx, j, p); err != nil && !s.KeepOnCancel {
+		r.Stop(j)
+	}
+	return j, err
+}
+
+// release ends the hold that a Run has on its job. If the call has the answer,
+// nobody else needs it.
+func (r *Registry) release(j *Job, answered bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	j.held = false
+	switch {
+	case !j.v.State.Final(): // end keeps it
+	case answered:
 		r.forgetLocked(j)
+	default:
+		r.keepLocked(j)
 	}
-	return j, nil
 }
 
 // Find is the job with that id, or ErrNotFound.
@@ -478,8 +530,11 @@ func (j *Job) View() View {
 
 func (j *Job) viewLocked() View {
 	v := j.v
-	if v.State == Running && j.ctx.Err() != nil {
-		v.State = Stopping
+	if !v.State.Final() && j.ctx.Err() != nil {
+		v.Told = context.Cause(j.ctx)
+		if v.State == Running {
+			v.State = Stopping
+		}
 	}
 	switch {
 	case v.Started.IsZero():
@@ -494,23 +549,32 @@ func (j *Job) viewLocked() View {
 // Over is closed when the job has ended.
 func (j *Job) Over() <-chan struct{} { return j.over }
 
+var errOver = errors.New("the job has ended")
+
 // Begin says that from here on the work may have changed something. It fails
-// if the job was stopped by now, and then the work must not go on.
+// if the job was stopped or has ended by now, and then the work must not go on.
 func (j *Job) Begin() error {
 	j.r.mu.Lock()
 	defer j.r.mu.Unlock()
 	if err := j.ctx.Err(); err != nil {
 		return err
 	}
+	if j.settled {
+		return errOver
+	}
 	j.v.Began = true
 	return nil
 }
 
 // Progress says what the job is at and how far. While doing stays the same,
-// done only grows, though goroutines may report out of order.
+// done only grows, though goroutines may report out of order. Like Phase and
+// Step, it does nothing once the job has ended.
 func (j *Job) Progress(doing string, done, total int) {
 	j.r.mu.Lock()
 	defer j.r.mu.Unlock()
+	if j.settled {
+		return
+	}
 	if doing == j.v.Doing {
 		done = max(done, j.v.Done)
 	}
@@ -522,6 +586,9 @@ func (j *Job) Progress(doing string, done, total int) {
 func (j *Job) Phase(doing string, total int) {
 	j.r.mu.Lock()
 	defer j.r.mu.Unlock()
+	if j.settled {
+		return
+	}
 	j.v.Doing, j.v.Done, j.v.Total = doing, 0, total
 }
 
@@ -529,6 +596,9 @@ func (j *Job) Phase(doing string, total int) {
 func (j *Job) Step(doing string) {
 	j.r.mu.Lock()
 	defer j.r.mu.Unlock()
+	if j.settled {
+		return
+	}
 	if doing != j.v.Doing {
 		j.v.Doing, j.v.Done, j.v.Total = doing, 0, 0
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"sync"
@@ -28,14 +29,18 @@ type Options struct {
 	Close func() <-chan struct{}
 	// Wait is how long ending may take, 30s if zero.
 	Wait time.Duration
+	// Calls is how long of that the calls have which still run when the jobs
+	// have ended, all of it if zero. A call can hang where no job is at stake.
+	Calls time.Duration
 }
 
 // Run serves until the app closes In, which is how an app leaves, or ctx ends.
 // Then the calls that still run are cancelled, jobs are told to stop, and Run
 // waits for both.
 //
-// It returns nil when the app left, the error of ctx when that ended, and
-// ErrStillWorking when the wait was over first. s can be run once.
+// It returns nil when the app left, the error of ctx when that ended,
+// ErrStillWorking when the wait was over first, and otherwise what went wrong
+// between app and server. s can be run once.
 func Run(ctx context.Context, s *mcp.Server, o Options) error {
 	if o.In == nil {
 		o.In = os.Stdin
@@ -71,27 +76,35 @@ func Run(ctx context.Context, s *mcp.Server, o Options) error {
 	case <-ctx.Done():
 	}
 	why := ctx.Err()
-	select {
-	case <-in.ended: // whatever the SDK makes of that
-		err = nil
-	default:
-	}
 
 	timeout := time.NewTimer(o.Wait)
 	defer timeout.Stop()
 	endCalls()
-	var idle <-chan struct{}
+	var closed <-chan struct{}
 	if o.Close != nil {
-		idle = o.Close()
+		// Apart, since what it runs of the app may hang as well.
+		done := make(chan struct{})
+		go func() {
+			if idle := o.Close(); idle != nil {
+				<-idle
+			}
+			close(done)
+		}()
+		closed = done
 	}
-	for ran != nil || idle != nil {
+	var late <-chan time.Time
+	if closed == nil {
+		late = o.callsOver()
+	}
+	for ran != nil || closed != nil {
 		select {
-		case late := <-ran:
-			_ = late // it was told to end
+		case err = <-ran:
 			ran = nil
-		case <-idle:
-			idle = nil
+		case <-closed:
+			closed, late = nil, o.callsOver()
 			stop()
+		case <-late:
+			return fmt.Errorf("%w: a call, %s after the jobs", ErrStillWorking, o.Calls)
 		case <-timeout.C:
 			return fmt.Errorf("%w after %s", ErrStillWorking, o.Wait)
 		}
@@ -99,7 +112,14 @@ func Run(ctx context.Context, s *mcp.Server, o Options) error {
 	if why != nil {
 		return why
 	}
-	return err
+	return in.explain(err)
+}
+
+func (o Options) callsOver() <-chan time.Time {
+	if o.Calls <= 0 {
+		return nil
+	}
+	return time.After(o.Calls)
 }
 
 // reader says when reading ended, which the SDK tells only once every call
@@ -108,15 +128,40 @@ type reader struct {
 	io.ReadCloser
 	once  sync.Once
 	ended chan struct{}
+	err   error // once ended is closed
 }
 
 func (r *reader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	if err != nil {
-		r.once.Do(func() { close(r.ended) })
+		r.once.Do(func() {
+			r.err = err
+			close(r.ended)
+		})
 	}
 	return n, err
 }
+
+// explain is what went wrong, given what the SDK says: nothing, if the app
+// left or the server was told to end.
+func (r *reader) explain(err error) error {
+	select {
+	case <-r.ended:
+		if errors.Is(r.err, io.EOF) {
+			return nil
+		}
+		if !shut(r.err) { // or the SDK closed it, for a reason of its own
+			return fmt.Errorf("read from the app: %w", r.err)
+		}
+	default:
+	}
+	if shut(err) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func shut(err error) bool { return errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) }
 
 // writer stays open when the SDK is done with it.
 type writer struct{ io.Writer }
@@ -124,32 +169,64 @@ type writer struct{ io.Writer }
 func (writer) Close() error { return nil }
 
 // Signals is a context that ends when the process is told to: by Ctrl+C, by
-// whoever ends it, or by a terminal that closes. It also has a write to an app
-// that is gone fail instead of ending the process in the middle of its work.
+// whoever ends it, or by a terminal that closes. What the process was started
+// to ignore, as nohup does, it still ignores. Signals also has a write to an
+// app that is gone fail instead of ending the process in the middle of its work.
 func Signals(ctx context.Context) (context.Context, context.CancelFunc) {
-	signal.Ignore(syscall.SIGPIPE)
-	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	// Not signal.Ignore: programs that the server starts would inherit that.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	heard := []os.Signal{syscall.SIGTERM}
+	for _, s := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if !signal.Ignored(s) {
+			heard = append(heard, s)
+		}
+	}
+	return signal.NotifyContext(ctx, heard...)
 }
 
 // Progress is a function that tells the app how a call is going, or nil if the
-// app does not want to know. ctx and req are those of the call.
-func Progress(ctx context.Context, req *mcp.CallToolRequest) func(message string) {
+// app does not want to know. ctx and req are those of the call. A total of 0
+// means that nobody knows how much there is.
+func Progress(ctx context.Context, req *mcp.CallToolRequest) func(message string, done, total int) {
 	if req == nil || req.Session == nil || req.Params == nil || req.Params.GetProgressToken() == nil {
 		return nil
 	}
-	token, n, gone := req.Params.GetProgressToken(), 0.0, false
+	token, gone := req.Params.GetProgressToken(), false
+	var c counter
 	var mu sync.Mutex
-	return func(message string) {
+	return func(message string, done, total int) {
 		mu.Lock()
 		defer mu.Unlock()
 		if gone {
 			return
 		}
-		// The protocol wants a number that grows, and counts start over at
-		// each step of the work. So the counts go into the message.
-		n++
+		p := &mcp.ProgressNotificationParams{ProgressToken: token, Message: message}
+		p.Progress, p.Total = c.next(done, total)
 		ctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		gone = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: token, Progress: n, Message: message}) != nil
+		gone = req.Session.NotifyProgress(ctx, p) != nil
 	}
+}
+
+// counter makes one count that always grows, as the protocol wants it, of
+// counts that start over at each step of the work.
+type counter struct {
+	last float64 // sent
+	base float64 // what the steps before came to
+	done int     // in this step
+}
+
+func (c *counter) next(done, total int) (progress, of float64) {
+	if total <= 0 {
+		c.last = math.Floor(c.last) + 1
+		c.base, c.done = c.last, 0
+		return c.last, 0
+	}
+	if done < c.done {
+		c.base = math.Floor(c.last)
+	}
+	c.done = done
+	// The same again, with another message, is the least bit more.
+	c.last = max(c.base+float64(done), math.Nextafter(c.last, math.Inf(1)))
+	return c.last, c.base + float64(total)
 }

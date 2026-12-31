@@ -7,9 +7,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -46,8 +50,8 @@ func newServer(r *rig) *mcp.Server {
 			return nil, nil, err
 		case "progress":
 			if tell := Progress(ctx, req); tell != nil {
-				tell("one")
-				tell("two")
+				tell("one", 1, 4)
+				tell("two", 0, 0)
 			}
 			return nil, nil, nil
 		}
@@ -165,7 +169,7 @@ func TestProgress(t *testing.T) {
 	r := serve(context.Background(), t, time.Minute, func(p *mcp.ProgressNotificationParams) {
 		mu.Lock()
 		defer mu.Unlock()
-		if got = append(got, fmt.Sprint(p.ProgressToken, p.Progress, p.Message)); len(got) == 2 {
+		if got = append(got, fmt.Sprint(p.ProgressToken, p.Progress, p.Total, p.Message)); len(got) == 2 {
 			close(done)
 		}
 	})
@@ -179,7 +183,7 @@ func TestProgress(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	slices.Sort(got)
-	if !slices.Equal(got, []string{"t1one", "t2two"}) {
+	if !slices.Equal(got, []string{"t1 4one", "t2 0two"}) {
 		t.Errorf("%q", got)
 	}
 	r.leave()
@@ -191,9 +195,100 @@ func TestProgress(t *testing.T) {
 	}
 }
 
+// The count grows whatever the work does, and is exact in the first step.
+func TestCounter(t *testing.T) {
+	var c counter
+	last := 0.0
+	for i, x := range []struct {
+		done, total int
+		want, of    float64
+	}{{0, 0, 1, 0}, {0, 3, 1, 4}, {2, 3, 3, 4}, {2, 3, 3, 4}, {0, 5, 3, 8}, {5, 5, 8, 8}, {0, 0, 9, 0}, {1, 2, 10, 11}} {
+		got, of := c.next(x.done, x.total)
+		if got <= last || got-x.want > 1e-9 || got < x.want || of != x.of {
+			t.Errorf("%d: %v of %v after %v, want %v of %v", i, got, of, last, x.want, x.of)
+		}
+		last = got
+	}
+	c = counter{}
+	if got, of := c.next(3, 7); got != 3 || of != 7 {
+		t.Errorf("%v of %v", got, of)
+	}
+}
+
+func empty() *mcp.Server {
+	return mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+}
+
+func TestACloseThatHangs(t *testing.T) {
+	in, app := io.Pipe()
+	_ = app.Close()
+	hang := make(chan struct{})
+	defer close(hang)
+	err := Run(context.Background(), empty(), Options{In: in, Out: io.Discard, Wait: 20 * time.Millisecond, Close: func() <-chan struct{} { <-hang; return nil }})
+	if !errors.Is(err, ErrStillWorking) {
+		t.Errorf("%v", err)
+	}
+}
+
+// A call that hangs does not hold the process for as long as a job may.
+func TestACallThatHangs(t *testing.T) {
+	in, app := io.Pipe()
+	out, answers := io.Pipe()
+	r := &rig{started: make(chan struct{}, 1), hold: make(chan struct{})}
+	defer close(r.hold)
+	served := make(chan error, 1)
+	go func() {
+		served <- Run(context.Background(), newServer(r), Options{In: in, Out: answers, Wait: time.Hour, Calls: 20 * time.Millisecond, Close: func() <-chan struct{} { return nil }})
+	}()
+	go func() { _, _ = io.Copy(io.Discard, out) }()
+	for _, line := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"app","version":"0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"work","arguments":{"kind":"call"}}}`,
+	} {
+		if _, err := io.WriteString(app, line+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-r.started
+	_ = app.Close()
+	if err := <-served; !errors.Is(err, ErrStillWorking) {
+		t.Errorf("%v", err)
+	}
+}
+
+type badDisk struct{}
+
+var errDisk = errors.New("disk gone")
+
+func (badDisk) Read([]byte) (int, error) { return 0, errDisk }
+func (badDisk) Close() error             { return nil }
+
+func TestWhatWentWrongIsSaid(t *testing.T) {
+	if err := Run(context.Background(), empty(), Options{In: badDisk{}, Out: io.Discard}); !errors.Is(err, errDisk) {
+		t.Errorf("%v", err)
+	}
+	for range 100 {
+		in, app := io.Pipe()
+		go func() { _, _ = io.WriteString(app, "no message\n") }()
+		if err := Run(context.Background(), empty(), Options{In: in, Out: io.Discard}); err == nil {
+			t.Fatal("nothing is said of a line that is no message")
+		}
+	}
+}
+
 const childEnv = "MCPSERVE_CHILD"
 
+const signalsEnv = "MCPSERVE_SIGNALS"
+
 func TestMain(m *testing.M) {
+	if os.Getenv(signalsEnv) != "" {
+		_, stop := Signals(context.Background())
+		defer stop()
+		out, err := exec.Command("sh", "-c", "grep SigIgn /proc/self/status").Output()
+		fmt.Print(signal.Ignored(syscall.SIGHUP), string(out), err)
+		os.Exit(0)
+	}
 	if out := os.Getenv(childEnv); out != "" {
 		child(out)
 	}
@@ -262,5 +357,25 @@ func TestAProcessSavesItsWork(t *testing.T) {
 				t.Errorf("%q %v", b, err)
 			}
 		})
+	}
+}
+
+// nohup still works, and what the server starts is not deaf to SIGPIPE.
+func TestSignalsLeaveOthersAlone(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc")
+	}
+	for trap, ignored := range map[string]bool{"": false, "trap '' HUP; ": true} {
+		cmd := exec.Command("sh", "-c", trap+`exec "$0"`, os.Args[0])
+		cmd.Env = append(os.Environ(), signalsEnv+"=1")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hup, rest, _ := strings.Cut(string(out), "SigIgn:")
+		mask, err := strconv.ParseUint(strings.Fields(rest)[0], 16, 64)
+		if err != nil || hup != fmt.Sprint(ignored) || mask&(1<<(syscall.SIGPIPE-1)) != 0 {
+			t.Errorf("%q: %s %v", trap, out, err)
+		}
 	}
 }
