@@ -3,6 +3,11 @@
 Release notes, written by hand once per release; see
 [README.md](README.md#cutting-a-release).
 
+## v0.1.1 (2027-01-01) — sizes as GB
+
+- `bytesize`: `Format` and `Decimals` take `bytesize.Short` to write KB, MB and GB instead of KiB, MiB
+  and GiB. Without it nothing changes.
+
 ## v0.1.0 (2026-12-31) — the first version
 
 Eight packages:

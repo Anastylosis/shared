@@ -17,7 +17,7 @@ The licence lets you use it all the same; copying the few files you need is the 
 | `mcpserve` | running an MCP server for as long as its app wants it, and ending it without cutting work off |
 | `visible` | spelling out characters that change a text without being seen |
 | `semver` | comparing release versions, and builds from git after one |
-| `bytesize` | 1.2 GiB |
+| `bytesize` | 1.2 GiB, or 1.2 GB if asked |
 
 An app compiles only what it imports: `runlock` and `bytesize` do not pull in SSH or MCP.
 

@@ -25,3 +25,19 @@ func TestFormat(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestUnits(t *testing.T) {
+	for n, want := range map[int64]string{
+		0: "0 B", 1023: "1023 B", 1536: "1.50 KB", 1<<20 - 1: "1.00 MB", 3 << 29: "1.50 GB", 1 << 40: "1.00 TB", -1536: "-1.50 KB",
+	} {
+		if got := Decimals(n, 2, Short); got != want {
+			t.Errorf("%d: %q, want %q", n, got, want)
+		}
+	}
+	if got := Format(1536, Short); got != "1.5 KB" {
+		t.Error(got)
+	}
+	if got := Format(1536, IEC); got != Format(1536) {
+		t.Error(got)
+	}
+}
